@@ -4,7 +4,7 @@
 - **Author(s):** `@khanglvm`
 - **Assisted-by:** `Antigravity (gemini-4-neon)`
 - **Status:** Draft Proposal
-- **Base USDC Payout Address (optional):** `To be provided upon ratification/merge`
+- **Base USDC Payout Address (optional):** `0xd23ccda942989d346d6b73dfa67126dd9fe74473`
 
 ---
 
