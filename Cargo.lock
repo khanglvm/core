@@ -9,3 +9,10 @@ version = "0.1.0"
 [[package]]
 name = "pq-bench"
 version = "0.1.0"
+
+[[package]]
+name = "redteam-rfc003-pr48"
+version = "0.1.0"
+dependencies = [
+ "core-types",
+]

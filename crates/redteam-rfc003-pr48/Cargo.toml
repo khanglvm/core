@@ -1,0 +1,10 @@
+[package]
+name = "redteam-rfc003-pr48"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Executable Tier T4 red-team PoC harness and hardened reference fixes for RFC-003 PR #48"
+
+[dependencies]
+core-types = { path = "../core-types" }
