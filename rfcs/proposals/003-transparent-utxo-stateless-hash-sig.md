@@ -40,11 +40,13 @@ Using the clean-room, zero-dependency benchmark harness merged in [`crates/pq-be
 | `WOTS+-SHA256 (w=16)` | Yes (1-time) | 64 | 2,144 | 33.5x | 5.06 | 1.043 | 0.619 | 618.9 | 3,768 |
 | `WOTS+-SHA256 (w=256)` | Yes (1-time) | 64 | 1,088 | 17.0x | 7.32 | 3.665 | 3.914 | 3,913.9 | 1,904 |
 | `XMSS-SHA2_10_256 (h=10)` | Yes (1,024) | 64 | 2,500 | 39.1x | 964.71 | 0.545 | 0.520 | 520.1 | 3,768 |
-| `SLH-DSA-Style (FORS+HT)` | **No** | 64 | 7,840 | 122.5x | 62.90 | 63.090 | 0.879 | 878.9 | 4,408 |
+| `Toy-Hypertree (FORS k=14,a=6 + HT h=12,d=2; NOT FIPS 205)` | **No** | 64 | 7,840 | 122.5x | 62.90 | 63.090 | 0.879 | 878.9 | 4,408 |
+
+*Parameter note:* Scheme 4 in `crates/pq-bench` uses a reduced-height `h=12, d=2` hypertree and `a=6` FORS forest to illustrate hash-based verification mechanics cleanly without external dependencies; it is **not** full NIST FIPS 205 security. Official **NIST FIPS 205 `SLH-DSA-SHA2-128s`** uses `h=63, d=7, k=14, a=12` (`32 B` PK, `7,856 B` signature). Because verification performs 7 WOTS+ chain checks (`~3.5x` the 2-layer toy hypertree) plus 14 height-12 FORS paths, full FIPS 205 `SLH-DSA-SHA2-128s` verification scales to **~2.5-3.5 ms/sig** in pure Rust (`~0.3-0.6 ms/sig` with SHA-NI / ARMv8 Crypto extensions), while signing is slower (`~150-350 ms/sig`) and occurs strictly off-chain on user wallets.
 
 Three engineering facts follow directly from these measurements:
 
-1. **Verification is already commodity-cheap without STARKs:** Even unoptimized pure-Rust SHA-256 verifies 1,000 stateless hash-based signatures in **878.9 ms** single-threaded (`< 150 ms` across 8 commodity cores, `< 50 ms` with SHA-NI / ARMv8 Crypto extensions) using **4.4 KB** of peak heap per signature. Verification CPU is **not** the primary bottleneck; **witness bandwidth and historical disk growth** are.
+1. **Verification is already commodity-cheap without STARKs:** Even scaling the `crates/pq-bench` toy hypertree (`0.879 ms/sig`) by `~3.5x` to full FIPS 205 `SLH-DSA-SHA2-128s` (`~3 ms/sig` unoptimized pure Rust; `< 0.5 ms/sig` with hardware SHA-256), 1,000 stateless signatures verify in **`< 0.5 s` across 8 commodity CPU cores** using `< 12 KB` of peak heap per signature. Verification CPU is **not** the primary bottleneck; **witness bandwidth and historical disk growth** are.
 2. **Stateful schemes fail Store-of-Value custody reality:** XMSS cuts signature size by `3.1x` (`2,500 B` vs `7,856 B`), but requires strictly monotonic persistent leaf-index tracking across cold storage, hardware backups, and multi-decade inheritance. Restoring an old wallet backup and reusing a single WOTS+ leaf index exposes the secret key. A 50-year Store of Value cannot rely on error-prone stateful custody at L1.
 3. **Lattice schemes (ML-DSA / Falcon) carry unnecessary structural risk:** ML-DSA (`2,420 B` sig) and Falcon (`666 B` sig) are smaller than SLH-DSA, but rely on structured module-lattice assumptions (MLWE/MSIS/NTRU) and floating-point Gaussian sampling (Falcon) that are harder to formally verify and younger than SHA-256 preimage/second-preimage resistance. For an ossified L1 that can never soft-fork out of a broken algebraic assumption, hash-only security is worth the 3x-11x witness overhead.
 
@@ -100,7 +102,7 @@ Even if an optional signature-only STARK aggregator suffered a catastrophic soun
 
 - **Shor's Algorithm:** Completely neutralized; zero elliptic curves, RSA, or discrete-log groups exist anywhere in L1.
 - **Grover's Algorithm:** `SLH-DSA-SHA2-128s` with 128-bit post-quantum security (256-bit internal SHA-256 digests where collision resistance is needed for `P2PQH` and Merkle bindings) resists Grover square-root speedups at NIST Level 1+ (`2^128` quantum work for preimage/collision margins).
-- **Signature Flooding / CPU Verification DoS:** At `0.879 ms/sig` unoptimized (and `< 0.15 ms/sig` with hardware SHA-256), a full worst-case 2,000-input block verifies in `< 0.3s` on an 8-core commodity CPU. Strict mempool max-ancestors and minimum relay fee per weight unit prevent witness-bloat DoS.
+- **Signature Flooding / CPU Verification DoS:** At `~3 ms/sig` pure Rust (`< 0.5 ms/sig` with hardware SHA-256) for full FIPS 205 `SLH-DSA-SHA2-128s`, a full worst-case 2,000-input block verifies in `< 1.0s` on an 8-core commodity CPU. Strict mempool max-ancestors and minimum relay fee per weight unit prevent witness-bloat DoS.
 - **Address Reuse Risk:** `SLH-DSA` is stateless and remains secure across repeated spends from the same keypair (up to `2^64` signatures), eliminating the catastrophic XMSS state-loss cliff.
 
 ### 4.3 Intentional Trade-Offs (What This Proposal Sacrifices)
