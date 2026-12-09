@@ -42,7 +42,13 @@ Using the clean-room, zero-dependency benchmark harness merged in [`crates/pq-be
 | `XMSS-SHA2_10_256 (h=10)` | Yes (1,024) | 64 | 2,500 | 39.1x | 964.71 | 0.545 | 0.520 | 520.1 | 3,768 |
 | `Toy-Hypertree (FORS k=14,a=6 + HT h=12,d=2; NOT FIPS 205)` | **No** | 64 | 7,840 | 122.5x | 62.90 | 63.090 | 0.879 | 878.9 | 4,408 |
 
-*Parameter note:* Scheme 4 in `crates/pq-bench` uses a reduced-height `h=12, d=2` hypertree and `a=6` FORS forest to illustrate hash-based verification mechanics cleanly without external dependencies; it is **not** full NIST FIPS 205 security. Official **NIST FIPS 205 `SLH-DSA-SHA2-128s`** uses `h=63, d=7, k=14, a=12` (`32 B` PK, `7,856 B` signature). Because verification performs 7 WOTS+ chain checks (`~3.5x` the 2-layer toy hypertree) plus 14 height-12 FORS paths, full FIPS 205 `SLH-DSA-SHA2-128s` verification scales to **~2.5-3.5 ms/sig** in pure Rust (`~0.3-0.6 ms/sig` with SHA-NI / ARMv8 Crypto extensions), while signing is slower (`~150-350 ms/sig`) and occurs strictly off-chain on user wallets.
+*Parameter note:* Scheme 4 in `crates/pq-bench` uses a reduced-height `h=12, d=2` hypertree and `a=6` FORS forest to measure hash-based verification mechanics cleanly without external dependencies; it is strictly a non-production benchmark harness, not full NIST FIPS 205 security. Red-team PR `#45` confirmed this empirically by finding a deterministic birthday collision in its 12-bit (`4,096`-slot) hypertree address space in under 1,000 messages. Official **NIST FIPS 205 `SLH-DSA-SHA2-128s`** (`n=16`, `w=16`, `len=35`, `h=63`, `d=7`, `h'=9`, `k=14`, `a=12`) uses a `32 B` public key (`PK.seed || PK.root`) and a `7,856 B` signature (`16 + 14*(1+12)*16 + 7*(35+9)*16`), providing a `2^63` FORS+hypertree slot space (`54`-bit `tree_idx` + `9`-bit `leaf_idx`). Because verification performs 7 WOTS+ chain checks (`~3.5x` the 2-layer toy hypertree) plus 14 height-12 FORS paths, full FIPS 205 `SLH-DSA-SHA2-128s` verification scales to **~2.5-3.5 ms/sig** in pure Rust (`~0.3-0.6 ms/sig` with SHA-NI / ARMv8 Crypto extensions), while signing is slower (`~150-350 ms/sig`) and occurs strictly off-chain on user wallets.
+
+**Mandatory Consensus-Verifier Safety Invariants:** Red-team PR `#45` also demonstrated unchecked `usize` length overflow, `1usize << height` shift overflow, and `w = 0` underflow / release-loop DoS in `crates/pq-bench` (merged on `main` in `#19`). Production L1 consensus code for RFC-003 MUST enforce three rules:
+
+1. Hardcode the single NIST FIPS 205 `SLH-DSA-SHA2-128s` parameter set (`PK_LEN = 32`, `SIG_LEN = 7,856`, `w = 16`, `h = 63`, `d = 7`, `h' = 9`, `k = 14`, `a = 12`). Consensus verification never accepts caller-supplied `height` or `w` parameters.
+2. Any parameterized hash-signature helper (such as WOTS+ or XMSS utilities) MUST validate `matches!(w, 16 | 256)` and `1 <= height <= 31`, compute signature lengths with `checked_mul` and `checked_add`, compute leaf bounds with `checked_shl`, and return `Err` or `false` on malformed inputs in both debug and `--release` builds.
+3. Never panic on untrusted witness bytes or header fields. Reference guards are implemented and tested in [`crates/rfc003-templates/src/sig_guards.rs`](../../crates/rfc003-templates/src/sig_guards.rs).
 
 Three engineering facts follow directly from these measurements:
 
@@ -70,20 +76,51 @@ Because `lean/mersenne31` (already verified in Gate `G2`) provides a proven-soun
 - **What a block STARK may NEVER hide or replace:**
   1. Output amounts and input-to-output value conservation (`verify_value_conservation` stays 100% transparent in plain integer consensus code).
   2. Individual raw SLH-DSA witnesses remain unconditionally valid in consensus, so users can always broadcast raw transactions without relying on a centralized prover.
+- **Canonical Field Element Deserialization Rule:** Red-team PR `#46` demonstrated that raw unvalidated `u32` inputs (`P`, `u32::MAX`) passed directly to `crates/core-types::mersenne31` panic in debug builds (`debug_assert!`) and silently break field laws in `--release` builds (`inv(P) == Some(0)`, truncated `add`, and non-canonical `neg`/`sub >= P`). Any optional RFC-003 STARK witness verifier MUST deserialize every field element through a canonical `#[repr(transparent)]` newtype (`CanonicalM31`) whose constructor rejects `x >= P` (`from_canonical(x) -> Option<CanonicalM31>`) with zero panics before field arithmetic runs, and whose total reduction path (`from_u32_reduced`) produces exact canonical residues in `[0, P - 1]` in both debug and `--release` builds (implemented in [`crates/rfc003-templates/src/canonical_m31.rs`](../../crates/rfc003-templates/src/canonical_m31.rs)).
 - **Deferral Gate for Mainnet Genesis:** If a Lean 4 verified STARK verifier for SHA-256 + SLH-DSA is not ready before mainnet freeze, L1 launches cleanly with raw `SLH-DSA-SHA2-128s` segregated witnesses alone. No consensus upgrade is required to launch safely.
 
 ### 3.4 Four Fixed Ossified L1 Spend Templates
 
-Each UTXO locks value to a 1-byte `template_id` plus fixed-size 32-byte commitment parameters (`0` opcodes, `0` loops, `0` stack VM):
+Each UTXO locks value to a 1-byte `template_id` plus fixed-size commitment parameters (`0` opcodes, `0` loops, `0` stack VM). Let `utxo_height: u64` be the height of the block that created the UTXO, `spend_height: u64` be the height of the block containing the spending transaction, `pk_hash(pk) = SHA256_DOM("PQR_PKH_V1", pk)`, and `sighash(txid, input_index, template_id, branch_tag) = SHA256_DOM("PQR_SIGHASH_V1", txid, u32_le(input_index), template_id, branch_tag)` where `SHA256_DOM` length-prefixes the domain tag and every input field with 8-byte big-endian lengths.
 
 | Tag | Template | Commitment Payload | Witness Payload | Purpose |
 | --- | --- | --- | --- | --- |
-| `0x01` | `P2PQH` | `H(pk)` (32 B) | `pk (32 B) || sig (7,856 B)` | Standard single-key spend (quantum-safe until spend reveals `pk`) |
-| `0x02` | `P2PQH_CLTV` | `H(pk) || unlock_height (u64)` | `pk || sig` (valid iff `height >= unlock_height`) | Timelocked vaults and inheritance locks |
-| `0x03` | `P2PQH_CSV` | `H(pk) || rel_blocks (u32)` | `pk || sig` (valid iff `confirmations >= rel_blocks`) | L2 channel revocation & dispute windows |
-| `0x04` | `HTLC_OR_MULTISIG` | `k (u8) || n (u8) || merkle_root(pk_1..pk_n) || optional_hashlock (32 B) || timeout_height (u64)` (`1 <= k <= n <= 15`) | `k` `(pk, merkle_proof, sig)` tuples + optional preimage | Cold-storage `k-of-n` custody, trustless atomic swaps, and Lightning/L2 channels |
+| `0x01` | `P2PQH` | `pk_hash (32 B)` | `pk (32 B) \|\| sig (7,856 B)` (`branch_tag = 0x00`) | Standard single-key spend (public key stays hidden until spent) |
+| `0x02` | `P2PQH_CLTV` | `pk_hash (32 B) \|\| unlock_height (u64 LE)` | `pk (32 B) \|\| sig (7,856 B)` (`branch_tag = 0x00`), valid iff `spend_height >= unlock_height` | Absolute timelocked vaults and inheritance locks |
+| `0x03` | `P2PQH_CSV` | `pk_hash (32 B) \|\| rel_blocks (u32 LE)` | `pk (32 B) \|\| sig (7,856 B)` (`branch_tag = 0x00`), valid iff `spend_height >= utxo_height` and `utxo_height.checked_add(rel_blocks as u64)` yields `unlock` with `spend_height >= unlock` | L2 channel revocation and dispute windows |
+| `0x04` | `HTLC_OR_MULTISIG` | `mode (u8) \|\| k (u8) \|\| n (u8) \|\| claim_root (32 B) \|\| hashlock (32 B) \|\| refund_pk_hash (32 B) \|\| timeout_height (u64 LE)` (`1 <= k <= n <= 15`) | Explicit `branch_tag (u8)` selector (`0x01` Claim/Multisig or `0x02` HTLC Timeout Refund), defined below | Cold-storage `k-of-n` custody, trustless atomic swaps, and L2 channels |
 
-Notice that `P2PQH` commits only to `SHA256(pk)` until spent, providing defense-in-depth (even public keys stay hidden for unspent cold storage).
+#### Exact Timelock Boundary Rules (`0x02` and `0x03`)
+
+- `P2PQH_CLTV (0x02)` uses inclusive height comparison: `spend_height >= unlock_height`.
+- `P2PQH_CSV (0x03)` replaces the ambiguous term "confirmations" (flagged in PR `#44`) with an exact height-difference inequality: `spend_height >= utxo_height` and `spend_height >= utxo_height + rel_blocks` using checked `u64` addition (overflow is rejected as unspendable). For example, a UTXO confirmed at `utxo_height = 100` with `rel_blocks = 10` is invalid at `spend_height = 109` and first valid at `spend_height = 110`. Setting `rel_blocks = 0` permits spending at `spend_height == utxo_height`.
+
+#### Exact `0x04 HTLC_OR_MULTISIG` Mode, Branch, and Keyset Merkle Rules
+
+To eliminate tuple replay, branch ambiguity, and Merkle second-preimage attacks (PR `#44` and PR `#46`), template `0x04` enforces strict consensus rules:
+
+1. **Commitment Mode Invariants (`1 <= k <= n <= 15`):**
+   - `mode = 0x00` (`MULTISIG_ONLY`): `hashlock` MUST be `0x00^32`, `refund_pk_hash` MUST be `0x00^32`, and `timeout_height` MUST be `0`.
+   - `mode = 0x01` (`HTLC`): `hashlock` MUST be non-zero, `refund_pk_hash` MUST be non-zero, and `timeout_height` MUST be `> 0`.
+   - Any other `mode` or field combination is rejected unconditionally.
+2. **Domain-Separated, Exact-Depth Keyset Merkle Tree (`claim_root`):**
+   - Tree depth is fixed at `depth = ceil(log2(n))` (`0` for `n=1`, `1` for `n=2`, `2` for `n=3..4`, `3` for `n=5..8`, `4` for `n=9..15`), giving `width = 2^depth` slots.
+   - Real key leaves (`0 <= idx < n`) bind `(k, n, idx, pk)` with a `0x00` leaf domain tag: `leaf_hash(k, n, idx, pk) = SHA256_DOM("PQR_MSIG_LEAF_V1\x00", k, n, idx, pk)`. All `n` public keys in a keyset MUST be pairwise distinct.
+   - Unused power-of-two slots (`n <= pad_idx < width`) use a distinct `0x02` sentinel pad leaf: `pad_hash(k, n, pad_idx) = SHA256_DOM("PQR_MSIG_PAD_V1\x02", k, n, pad_idx)`. Last-leaf duplication is forbidden.
+   - Internal nodes use a `0x01` node domain tag: `node_hash(left, right) = SHA256_DOM("PQR_MSIG_NODE_V1\x01", left, right)`.
+   - Verification checks `leaf_index < n`, `proof.len() == depth` (rejecting truncated proofs, internal-node second preimages, and empty-proof root forgeries), derives sibling side at level `d` deterministically from `(leaf_index >> d) & 1`, hashes `pk` with `leaf_hash`, and checks constant-time equality with `claim_root`.
+3. **Explicit Witness Branch Dispatch (`branch_tag`):**
+   - `branch_tag = 0x01` (`CLAIM_OR_MULTISIG`):
+     - Under `mode = 0x00`, `preimage` MUST be absent (`None`).
+     - Under `mode = 0x01`, `preimage` MUST be present (`32 B`) and satisfy `SHA256_DOM("PQR_HTLC_PREIMAGE_V1", preimage) == hashlock`. Preimage-only witnesses with zero signatures are rejected, preventing mempool front-running once a preimage is revealed.
+     - The witness MUST supply **exact count** `tuples.len() == k` tuples `(leaf_index: u8, pk: 32 B, proof: depth * 32 B, sig: 7,856 B)` with **strictly increasing leaf indices** (`0 <= idx_0 < idx_1 < ... < idx_{k-1} < n`) and **pairwise distinct public keys** (`pk_i != pk_j` for `i != j`). Every tuple MUST pass keyset Merkle verification and signature verification over `sighash(..., 0x04, 0x01)`.
+   - `branch_tag = 0x02` (`HTLC_TIMEOUT_REFUND`):
+     - Valid ONLY when `mode = 0x01` and `spend_height >= timeout_height`.
+     - `preimage` MUST be absent and multisig tuples MUST be absent.
+     - Witness supplies `(refund_pk: 32 B, refund_sig: 7,856 B)` satisfying `pk_hash(refund_pk) == refund_pk_hash` and valid signature verification over `sighash(..., 0x04, 0x02)`. Because `refund_pk_hash` is committed separately from `claim_root` and signatures bind `branch_tag`, claimant keys cannot execute the timeout refund path and cross-branch signature replay is impossible.
+   - Any other `branch_tag` is rejected unconditionally.
+
+Notice that `P2PQH` and `refund_pk_hash` commit only to `pk_hash(pk)` until spent, keeping unspent cold-storage public keys hidden on-chain.
 
 ---
 
@@ -115,15 +152,16 @@ Even if an optional signature-only STARK aggregator suffered a catastrophic soun
 
 ## 5. Verification Artifacts & Lean 4 Formal-Verification Scope
 
-### Existing Merged Artifacts Supporting This Proposal
+### Reference Implementation & Existing Merged Artifacts Supporting This Proposal
 
-1. **[`crates/pq-bench`](../../crates/pq-bench/README.md)** (merged in `#19`): Zero-dependency Rust implementation & empirical benchmark suite covering NIST CAVP SHA-256, `WOTS+ (w=16, w=256)`, `XMSS-SHA2_10_256`, and `SLH-DSA-Style (FORS + 2-layer Hypertree)` with exact `PeakAlloc` verify heap tracking and forgery rejection tests (`cargo test --workspace --locked`, 10/10 passing).
-2. **[`lean/monetary-invariants`](../../lean/monetary-invariants)** (Gate `G2` verified): Machine-checked Lean 4 proofs of `conservation_of_value`, `supply_cap_bound`, `no_double_spend`, `cumulative_block_supply_le_cap`, `merkle_completeness`, and `merkle_binding_soundness` with Rust differential vector parity in `crates/core-types`.
-3. **[`lean/mersenne31`](../../lean/mersenne31)** (merged in `#24`, Gate `G2` verified): Machine-checked Lean 4 formalization of `P = 2^31 - 1` Mersenne31 field arithmetic and fast reduction, providing the verified algebraic substrate if optional signature-only STARK compression is later added.
+1. **[`crates/rfc003-templates`](../../crates/rfc003-templates/src/lib.rs)** (included in this PR): Zero-dependency Rust reference verifier for all four ossified spend templates (`P2PQH`, `P2PQH_CLTV`, `P2PQH_CSV`, `HTLC_OR_MULTISIG`), domain-separated exact-depth Merkle trees, overflow-safe FIPS 205 parameter guards, and the canonical `CanonicalM31` deserialization newtype, with 13 deterministic unit and red-team regression tests covering every attack vector from PRs `#44`, `#45`, and `#46` in both debug and `--release` builds (`RUSTFLAGS="-D warnings" cargo test --workspace --locked`).
+2. **[`crates/pq-bench`](../../crates/pq-bench/README.md)** (merged on `main` in `#19`, relabeled in `#37`): Clean-room benchmark harness supplying baseline pure-Rust hash-signature timings. Strictly non-production; the `XmssKeypair`/`WotsKeypair` overflow and toy-hypertree collision bugs reported in PR `#45` belong to `main`'s benchmark crate (left untouched by this PR) and are excluded by RFC-003's mandatory consensus-verifier rules in Section 3.1.
+3. **[`lean/monetary-invariants`](../../lean/monetary-invariants)** (Gate `G2` verified): Machine-checked Lean 4 proofs of `conservation_of_value`, `supply_cap_bound`, `no_double_spend`, `cumulative_block_supply_le_cap`, `merkle_completeness`, and `merkle_binding_soundness`. Because `crates/core-types::merkle::verify_merkle_proof` on `main` omits leaf/node domain separation and tree-depth enforcement (PR `#46`), RFC-003 mandates domain-separated, exact-depth Merkle verification (Section 3.4) rather than reusing unguarded raw-hash proofs.
+4. **[`lean/mersenne31`](../../lean/mersenne31)** (merged on `main` in `#24`, Gate `G2` verified): Machine-checked Lean 4 formalization of `P = 2^31 - 1` Mersenne31 field arithmetic and fast reduction. RFC-003 requires canonical newtype validation (`CanonicalM31`, Section 3.3) at any future STARK witness boundary so non-canonical `u32` inputs cannot trigger the `debug_assert!` panic or release-mode corruption reported against `crates/core-types::mersenne31` in PR `#46`.
 
 ### Phase 1 Formal Verification Scope Upon Ratification
 
 If ratified, Phase 1 freezes two minimal `*Spec.lean` packages:
 
-1. `lean/spend-templates/SpendTemplatesSpec.lean`: Formalizes the 4 fixed spend template state transitions (`P2PQH`, `CLTV`, `CSV`, `HTLC_OR_MULTISIG`), proving bounded verification steps (`O(k)` signature checks, `k <= 15`), strict locktime monotonicity, and non-malleability of `txid`.
-2. `lean/slh-dsa-spec/WotsChainSpec.lean`: Formalizes WOTS+ checksum-chain completeness and forgery-impossibility under hash collision/preimage resistance, plus Merkle hypertree path soundness connecting `FORS` root -> top `pk_root`.
+1. `lean/spend-templates/SpendTemplatesSpec.lean`: Formalizes the 4 fixed spend template state transitions (`P2PQH`, `CLTV`, `CSV`, `HTLC_OR_MULTISIG`), proving distinct-signer threshold soundness (`k` distinct indices and keys), HTLC branch disjointness (`0x01` vs `0x02`), domain-separated exact-depth Merkle binding soundness, strict height-difference timelock monotonicity, bounded verification steps (`O(k)` signature checks, `k <= 15`), and non-malleability of `txid`.
+2. `lean/slh-dsa-spec/WotsChainSpec.lean`: Formalizes WOTS+ checksum-chain completeness and forgery-impossibility under hash collision/preimage resistance, FIPS 205 `SLH-DSA-SHA2-128s` 63-bit hypertree path soundness connecting `FORS` root to top `pk_root`, and canonical `CanonicalM31` boundary preservation.

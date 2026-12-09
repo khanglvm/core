@@ -1,0 +1,9 @@
+[package]
+name = "rfc003-templates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reference spend-template verifier, domain-separated Merkle trees, FIPS 205 parameter guards, and canonical Mersenne31 boundary types for RFC-003"
+
+[dependencies]
