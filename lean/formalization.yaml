@@ -72,3 +72,80 @@ packages:
         symbol: MonetaryInvariants.merkle_binding_soundness
         statement_def: MonetaryInvariants.MerkleBindingSoundnessStmt
         status: verified
+
+  - name: mersenne31
+    path: lean/mersenne31
+    mapped_rust_crate: crates/core-types
+    vector_export_exe: export-vectors
+    verified_vectors_file: vectors/mersenne31_vectors.json
+    sparse_checkout_paths:
+      - lean/mersenne31
+    locked_spec_files:
+      - lean/mersenne31/Mersenne31/Mersenne31Spec.lean
+    editable_proof_files:
+      - lean/mersenne31/Mersenne31/Mersenne31Proofs.lean
+    theorems:
+      - id: fast_reduce_eq_mod
+        symbol: Mersenne31.fast_reduce_eq_mod
+        statement_def: Mersenne31.FastReduceEqModStmt
+        status: verified
+      - id: m31_add_eq_mod
+        symbol: Mersenne31.m31_add_eq_mod
+        statement_def: Mersenne31.AddEqModStmt
+        status: verified
+      - id: m31_sub_eq_mod
+        symbol: Mersenne31.m31_sub_eq_mod
+        statement_def: Mersenne31.SubEqModStmt
+        status: verified
+      - id: m31_mul_eq_mod
+        symbol: Mersenne31.m31_mul_eq_mod
+        statement_def: Mersenne31.MulEqModStmt
+        status: verified
+      - id: m31_add_closure
+        symbol: Mersenne31.m31_add_closure
+        statement_def: Mersenne31.AddClosureStmt
+        status: verified
+      - id: m31_sub_closure
+        symbol: Mersenne31.m31_sub_closure
+        statement_def: Mersenne31.SubClosureStmt
+        status: verified
+      - id: m31_neg_closure
+        symbol: Mersenne31.m31_neg_closure
+        statement_def: Mersenne31.NegClosureStmt
+        status: verified
+      - id: m31_mul_closure
+        symbol: Mersenne31.m31_mul_closure
+        statement_def: Mersenne31.MulClosureStmt
+        status: verified
+      - id: m31_add_comm
+        symbol: Mersenne31.m31_add_comm
+        statement_def: Mersenne31.AddCommStmt
+        status: verified
+      - id: m31_add_assoc
+        symbol: Mersenne31.m31_add_assoc
+        statement_def: Mersenne31.AddAssocStmt
+        status: verified
+      - id: m31_add_neg
+        symbol: Mersenne31.m31_add_neg
+        statement_def: Mersenne31.AddNegStmt
+        status: verified
+      - id: m31_add_sub_cancel
+        symbol: Mersenne31.m31_add_sub_cancel
+        statement_def: Mersenne31.AddSubCancelStmt
+        status: verified
+      - id: m31_mul_comm
+        symbol: Mersenne31.m31_mul_comm
+        statement_def: Mersenne31.MulCommStmt
+        status: verified
+      - id: m31_mul_assoc
+        symbol: Mersenne31.m31_mul_assoc
+        statement_def: Mersenne31.MulAssocStmt
+        status: verified
+      - id: m31_left_distrib
+        symbol: Mersenne31.m31_left_distrib
+        statement_def: Mersenne31.LeftDistribStmt
+        status: verified
+      - id: m31_right_distrib
+        symbol: Mersenne31.m31_right_distrib
+        statement_def: Mersenne31.RightDistribStmt
+        status: verified

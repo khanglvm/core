@@ -5,6 +5,7 @@
 
 pub mod emission;
 pub mod merkle;
+pub mod mersenne31;
 
 /// 32-byte cryptographic digest.
 pub type Hash32 = [u8; 32];
@@ -172,5 +173,39 @@ mod tests {
 
         assert_eq!(emission_checked, 11, "expected 11 Lean-verified emission vectors");
         assert_eq!(merkle_checked, 4, "expected 4 Lean-verified Merkle vectors");
+    }
+
+    #[test]
+    fn rust_matches_lean4_verified_mersenne31_vectors() {
+        use crate::mersenne31::{m31_add, m31_mul, m31_neg, m31_reduce_fast, m31_sub, M31_PRIME};
+
+        let raw = include_str!("../../../vectors/mersenne31_vectors.json");
+        let mut arith_checked = 0usize;
+        let mut reduce_checked = 0usize;
+
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("\"modulus\":") {
+                assert_eq!(extract_u64_field(trimmed, "modulus"), M31_PRIME);
+            } else if trimmed.starts_with("{\"a\":") {
+                let a = extract_u64_field(trimmed, "a");
+                let b = extract_u64_field(trimmed, "b");
+                assert_eq!(m31_add(a, b), extract_u64_field(trimmed, "add"), "m31_add mismatch for ({a}, {b})");
+                assert_eq!(m31_sub(a, b), extract_u64_field(trimmed, "sub"), "m31_sub mismatch for ({a}, {b})");
+                assert_eq!(m31_mul(a, b), extract_u64_field(trimmed, "mul"), "m31_mul mismatch for ({a}, {b})");
+                assert_eq!(m31_neg(a), extract_u64_field(trimmed, "neg_a"), "m31_neg mismatch for {a}");
+                arith_checked += 1;
+            } else if trimmed.starts_with("{\"x\":") {
+                let x = extract_u64_field(trimmed, "x");
+                let expected_fast = extract_u64_field(trimmed, "fast_reduce");
+                let expected_mod = extract_u64_field(trimmed, "nat_mod");
+                assert_eq!(m31_reduce_fast(x), expected_fast, "m31_reduce_fast mismatch for {x}");
+                assert_eq!(expected_fast, expected_mod, "fast_reduce != nat_mod for {x}");
+                reduce_checked += 1;
+            }
+        }
+
+        assert_eq!(arith_checked, 13, "expected 13 Lean-verified Mersenne31 arithmetic vectors");
+        assert_eq!(reduce_checked, 11, "expected 11 Lean-verified Mersenne31 fast-reduce vectors");
     }
 }
