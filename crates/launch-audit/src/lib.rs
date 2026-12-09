@@ -2,7 +2,7 @@
 //! - Deterministic 21,000,000 hard-cap integer emission (`97.5%` PoW + `<= 2.5%` zero-founder work-earned genesis)
 //! - 6-month cliff + 4-year linear block-height timelock
 //! - Domain-separated FIPS 180-4 SHA-256 Genesis Merkle tree over canonical `LEDGER.json` entries
-//! - Anti-farming T0/T1 micro-task pool cap enforcement
+//! - Anti-farming T0/T1 micro-task pool cap and 15% single-contributor concentration cap enforcement
 
 pub mod emission;
 pub mod merkle;
@@ -10,6 +10,8 @@ pub mod sha256;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use crate::emission::{
         asymptotic_pow_supply, block_subsidy, cumulative_pow_supply, total_circulating_supply,
         unlocked_genesis_amount, GENESIS_WORK_CAP, HALVING_INTERVAL_120S, INITIAL_POW_SUBSIDY_120S,
@@ -18,7 +20,8 @@ mod tests {
     };
     use crate::merkle::{
         audit_and_build_genesis, build_merkle_proof, hash_genesis_leaf, hash_internal_node,
-        parse_ledger_json, verify_merkle_proof, LedgerEntry, Tier,
+        mul_div_u128, parse_ledger_json, verify_merkle_proof, LedgerEntry, Tier,
+        SINGLE_CONTRIBUTOR_MAX_BPS,
     };
     use crate::sha256::{sha256, to_hex};
 
@@ -41,11 +44,12 @@ mod tests {
         assert_eq!(GENESIS_WORK_CAP + POW_SUPPLY_BUDGET, MAX_SUPPLY_CAP);
         assert!(pow_max + GENESIS_WORK_CAP <= MAX_SUPPLY_CAP);
 
-        // Verify terminal epoch hits exact zero subsidy.
-        assert_eq!(block_subsidy(TERMINAL_EPOCH_120S * HALVING_INTERVAL_120S), 0);
+        assert_eq!(
+            block_subsidy(TERMINAL_EPOCH_120S * HALVING_INTERVAL_120S),
+            0
+        );
         assert_eq!(block_subsidy(0), INITIAL_POW_SUBSIDY_120S);
 
-        // Verify monotonicity and cap across checkpoints including beyond terminal epoch.
         let heights = [
             0,
             1,
@@ -81,7 +85,10 @@ mod tests {
         let mid_unlocked = unlocked_genesis_amount(alloc, mid);
         assert_eq!(mid_unlocked, alloc / 2);
         assert_eq!(unlocked_genesis_amount(alloc, TIMELOCK_END_HEIGHT), alloc);
-        assert_eq!(unlocked_genesis_amount(alloc, TIMELOCK_END_HEIGHT + 500_000), alloc);
+        assert_eq!(
+            unlocked_genesis_amount(alloc, TIMELOCK_END_HEIGHT + 500_000),
+            alloc
+        );
     }
 
     #[test]
@@ -94,12 +101,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unbacked_founder_allocation_and_duplicate_commits() {
-        let valid_sha = "5d89a233322d397a73fdc228c64503750b8d0fca".to_string();
+    fn rejects_unbacked_founder_non_adjacent_duplicates_and_mixed_case_shas() {
+        let sha_a = "5d89a233322d397a73fdc228c64503750b8d0fca".to_string();
+        let sha_b = "1111111111111111111111111111111111111111".to_string();
+        let sha_upper = "5D89A233322D397A73FDC228C64503750B8D0FCA".to_string();
+
         let unbacked = LedgerEntry {
             id: "FOUNDER-0001".to_string(),
             pr_number: 0,
-            commit_sha: valid_sha.clone(),
+            commit_sha: sha_a.clone(),
             tier: Tier::T3,
             contributor_github: "founder".to_string(),
             credit_points: 1000,
@@ -107,47 +117,79 @@ mod tests {
         };
         assert!(audit_and_build_genesis(&[unbacked], GENESIS_WORK_CAP).is_err());
 
-        let dup_a = LedgerEntry {
+        // Regression #1 (PR #42): Non-adjacent duplicate (pr_number, commit_sha) interleaved by middle entry.
+        let e1 = LedgerEntry {
             id: "PAY-0001".to_string(),
             pr_number: 19,
-            commit_sha: valid_sha.clone(),
+            commit_sha: sha_a.clone(),
             tier: Tier::T2,
             contributor_github: "alice".to_string(),
             credit_points: 100,
             pq_pubkey_hash: [2u8; 32],
         };
-        let mut dup_b = dup_a.clone();
-        dup_b.id = "PAY-0002".to_string();
-        assert!(audit_and_build_genesis(&[dup_a, dup_b], GENESIS_WORK_CAP).is_err());
+        let e_mid = LedgerEntry {
+            id: "PAY-0002".to_string(),
+            pr_number: 19,
+            commit_sha: sha_b,
+            tier: Tier::T2,
+            contributor_github: "bob".to_string(),
+            credit_points: 100,
+            pq_pubkey_hash: [3u8; 32],
+        };
+        let mut e3 = e1.clone();
+        e3.id = "PAY-0003".to_string();
+        assert!(
+            audit_and_build_genesis(&[e1.clone(), e_mid, e3], GENESIS_WORK_CAP).is_err(),
+            "must reject non-adjacent duplicate (pr_number, commit_sha)"
+        );
+
+        // Regression #2 (PR #42): Uppercase / mixed-case hex commit SHA rejected as non-canonical.
+        let mut e_upper = e1.clone();
+        e_upper.id = "PAY-0004".to_string();
+        e_upper.commit_sha = sha_upper;
+        assert!(
+            audit_and_build_genesis(&[e1, e_upper], GENESIS_WORK_CAP).is_err(),
+            "must reject uppercase hex commit SHA"
+        );
     }
 
     #[test]
     fn micro_task_farming_clamped_to_10_percent_ceiling() {
         let mut entries = Vec::new();
-        // 100 farmed T1 micro-PRs totaling 2,000 raw points vs 1 major T3 RFC worth 500 points.
-        for i in 1..=100u64 {
+        // 10 farmed T1 micro-PRs totaling 2,000 raw points vs 2 major T3 RFCs totaling 500 points (12 handles < 20).
+        for i in 1..=10u64 {
             entries.push(LedgerEntry {
                 id: format!("FARM-{i:04}"),
                 pr_number: i,
                 commit_sha: format!("{i:040x}"),
                 tier: Tier::T1,
                 contributor_github: format!("sybil-{i}"),
-                credit_points: 20,
+                credit_points: 200,
                 pq_pubkey_hash: [3u8; 32],
             });
         }
         entries.push(LedgerEntry {
             id: "MAJOR-0001".to_string(),
+            pr_number: 998,
+            commit_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string(),
+            tier: Tier::T3,
+            contributor_github: "cryptographer-a".to_string(),
+            credit_points: 250,
+            pq_pubkey_hash: [4u8; 32],
+        });
+        entries.push(LedgerEntry {
+            id: "MAJOR-0002".to_string(),
             pr_number: 999,
             commit_sha: "ffffffffffffffffffffffffffffffffffffffff".to_string(),
             tier: Tier::T3,
-            contributor_github: "cryptographer".to_string(),
-            credit_points: 500,
-            pq_pubkey_hash: [4u8; 32],
+            contributor_github: "cryptographer-b".to_string(),
+            credit_points: 250,
+            pq_pubkey_hash: [5u8; 32],
         });
 
         let report = audit_and_build_genesis(&entries, GENESIS_WORK_CAP).expect("audit succeeds");
         assert!(report.micro_task_clamped);
+        assert!(!report.concentration_capped);
         let micro_alloc: u64 = report
             .leaves
             .iter()
@@ -160,13 +202,108 @@ mod tests {
             .filter(|l| !l.tier.is_micro_task())
             .map(|l| l.allocated_base_units)
             .sum();
-        // Micro-tasks strictly <= 10% of allocated pool even when 80% of raw points came from T1 farming.
         assert!(micro_alloc * 10 <= report.total_allocated_base_units + 100);
         assert!(major_alloc * 10 >= report.total_allocated_base_units * 89 / 10);
     }
 
     #[test]
-    fn repo_ledger_audits_cleanly_with_valid_merkle_proofs_and_order_invariance() {
+    fn single_contributor_15_percent_cap_enforced_above_20_handles() {
+        // Regression #3 (PR #42): 25 distinct handles where 1 whale holds 97.66% of raw points.
+        let mut entries = Vec::new();
+        entries.push(LedgerEntry {
+            id: "WHALE-0001".to_string(),
+            pr_number: 1,
+            commit_sha: format!("{:040x}", 1u64),
+            tier: Tier::T4,
+            contributor_github: "whale".to_string(),
+            credit_points: 100_000,
+            pq_pubkey_hash: [9u8; 32],
+        });
+        for i in 2..=25u64 {
+            entries.push(LedgerEntry {
+                id: format!("DEV-{i:04}"),
+                pr_number: i,
+                commit_sha: format!("{i:040x}"),
+                tier: Tier::T2,
+                contributor_github: format!("dev-{i}"),
+                credit_points: 100,
+                pq_pubkey_hash: [i as u8; 32],
+            });
+        }
+
+        let report = audit_and_build_genesis(&entries, GENESIS_WORK_CAP).expect("audit succeeds");
+        assert!(report.concentration_capped);
+        assert_eq!(report.unique_contributors, 25);
+
+        let max_allowed =
+            (GENESIS_WORK_CAP as u128 * SINGLE_CONTRIBUTOR_MAX_BPS as u128 / 10_000) as u64;
+        let mut by_handle: BTreeMap<String, u64> = BTreeMap::new();
+        for leaf in &report.leaves {
+            *by_handle
+                .entry(leaf.contributor_github.clone())
+                .or_insert(0) += leaf.allocated_base_units;
+        }
+        assert!(
+            by_handle["whale"] <= max_allowed,
+            "whale exceeded 15% cap: {} > {}",
+            by_handle["whale"],
+            max_allowed
+        );
+        assert_eq!(by_handle["whale"], max_allowed);
+        assert!(report.total_allocated_base_units <= GENESIS_WORK_CAP);
+    }
+
+    #[test]
+    fn large_u64_point_totals_never_overflow_or_wrap_in_micro_clamp() {
+        // Regression #4 (PR #42): major_raw = 2^60 and T1 = 2^60 previously overflowed u128 in debug/release.
+        let huge = 1u64 << 60;
+        let entries = vec![
+            LedgerEntry {
+                id: "BIG-MAJOR".to_string(),
+                pr_number: 10,
+                commit_sha: format!("{:040x}", 10u64),
+                tier: Tier::T3,
+                contributor_github: "alice".to_string(),
+                credit_points: huge,
+                pq_pubkey_hash: [1u8; 32],
+            },
+            LedgerEntry {
+                id: "BIG-MICRO".to_string(),
+                pr_number: 11,
+                commit_sha: format!("{:040x}", 11u64),
+                tier: Tier::T1,
+                contributor_github: "bob".to_string(),
+                credit_points: huge,
+                pq_pubkey_hash: [2u8; 32],
+            },
+        ];
+
+        let report = audit_and_build_genesis(&entries, GENESIS_WORK_CAP)
+            .expect("must handle 2^60 points without overflow");
+        assert!(report.micro_task_clamped);
+        let micro_alloc = report
+            .leaves
+            .iter()
+            .find(|l| l.tier.is_micro_task())
+            .unwrap()
+            .allocated_base_units;
+        let major_alloc = report
+            .leaves
+            .iter()
+            .find(|l| !l.tier.is_micro_task())
+            .unwrap()
+            .allocated_base_units;
+        // Exact 10% / 90% split under anti-farming clamp.
+        assert!(micro_alloc * 10 <= report.total_allocated_base_units + 10);
+        assert!(major_alloc * 10 >= report.total_allocated_base_units * 9 - 10);
+
+        // Direct 256-bit mul_div_u128 sanity check beyond u128::MAX intermediate product.
+        let big_u128 = 1u128 << 100;
+        assert_eq!(mul_div_u128(big_u128, big_u128, big_u128), big_u128);
+    }
+
+    #[test]
+    fn repo_ledger_audits_cleanly_with_typed_merkle_proofs_and_rejects_forgery() {
         let raw = include_str!("../../../LEDGER.json");
         let entries = parse_ledger_json(raw).expect("repo LEDGER.json must parse");
         assert!(entries.len() >= 6);
@@ -178,20 +315,51 @@ mod tests {
             GENESIS_WORK_CAP
         );
 
-        // Order invariance: reversing input entries produces identical Merkle root.
         let mut rev = entries.clone();
         rev.reverse();
         let report_rev = audit_and_build_genesis(&rev, GENESIS_WORK_CAP).expect("rev audit");
         assert_eq!(report.merkle_root, report_rev.merkle_root);
 
-        // Inclusion proof verification + tamper rejection for every leaf.
         let leaf_hashes: Vec<[u8; 32]> = report.leaves.iter().map(hash_genesis_leaf).collect();
-        for (idx, &lh) in leaf_hashes.iter().enumerate() {
+        let n = report.leaves.len();
+        for (idx, leaf) in report.leaves.iter().enumerate() {
             let proof = build_merkle_proof(&leaf_hashes, idx).expect("proof exists");
-            assert!(verify_merkle_proof(lh, &proof, report.merkle_root));
-            let mut tampered = lh;
-            tampered[0] ^= 0x01;
-            assert!(!verify_merkle_proof(tampered, &proof, report.merkle_root));
+            assert!(verify_merkle_proof(
+                leaf,
+                idx,
+                n,
+                &proof,
+                report.merkle_root
+            ));
+
+            // Tampered leaf allocation must fail.
+            let mut tampered = leaf.clone();
+            tampered.allocated_base_units += 1;
+            assert!(!verify_merkle_proof(
+                &tampered,
+                idx,
+                n,
+                &proof,
+                report.merkle_root
+            ));
+
+            // Regression #5 (PR #42): Empty depth-0 proof must fail for multi-leaf trees,
+            // and wrong leaf_index / leaf_count=0 must fail.
+            assert!(!verify_merkle_proof(leaf, idx, n, &[], report.merkle_root));
+            assert!(!verify_merkle_proof(
+                leaf,
+                idx,
+                0,
+                &proof,
+                report.merkle_root
+            ));
+            assert!(!verify_merkle_proof(
+                leaf,
+                (idx + 1) % n,
+                n,
+                &proof,
+                report.merkle_root
+            ));
         }
     }
 
